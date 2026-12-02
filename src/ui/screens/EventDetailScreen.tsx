@@ -378,11 +378,16 @@ export function EventDetailScreen() {
             online={online.online}
           />
 
-          {!closed && <LiveEstimatePanel eventId={eventId} treasurerPersonId={event.treasurerPersonId} currency={event.currency} />}
+          {/* LIVE-2: an open event shows only the live estimate; the full balances/settlement panels appear once it is closed. */}
+          {closed ? (
+            <>
+              <BalancesPanel eventId={eventId} members={activeMemberOptions} currency={event.currency} />
 
-          <BalancesPanel eventId={eventId} members={activeMemberOptions} currency={event.currency} />
-
-          <EventUnitsPanel eventId={eventId} treasurerPersonId={event.treasurerPersonId} currency={event.currency} />
+              <EventUnitsPanel eventId={eventId} treasurerPersonId={event.treasurerPersonId} currency={event.currency} />
+            </>
+          ) : (
+            <LiveEstimatePanel eventId={eventId} treasurerPersonId={event.treasurerPersonId} currency={event.currency} />
+          )}
 
           {online.online && (
             <div className="danger-zone">
