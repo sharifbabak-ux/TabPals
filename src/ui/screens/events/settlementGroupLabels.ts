@@ -31,6 +31,7 @@ export const SG_TEXT = {
   deleteMessage: (name: string) => `گروه «${name}» حذف شود؟ فقط گروه حذف می‌شود؛ تراز و سابقه‌ی هیچ‌کس تغییر نمی‌کند.`,
   deleteConfirm: "حذف",
   inOtherGroup: (name: string) => `در گروه «${name}» است`,
+  inOtherGroupConflict: (name: string) => `در گروه «${name}» هم هست؛ برای اصلاح از یکی بردارید`,
   genericSaveError: "ذخیره انجام نشد. دوباره تلاش کنید.",
   genericDeleteError: "حذف انجام نشد. دوباره تلاش کنید.",
   membersCount: (n: string) => `${n} نفر`

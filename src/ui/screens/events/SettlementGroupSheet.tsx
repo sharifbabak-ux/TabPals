@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { settlementGroupsRepository, SettlementGroupValidationError } from "@/data/repositories/settlementGroupsRepository";
 import type { SettlementGroup } from "@/data/types";
-import { draftErrors, normalizeDraft, otherGroupOf, toggleDraftMember, treasurerIsLocked, type DraftErrorCode, type GroupDraft } from "@/domain/settlementGroupForm";
+import { draftErrors, memberChipState, normalizeDraft, toggleDraftMember, treasurerIsLocked, type DraftErrorCode, type GroupDraft } from "@/domain/settlementGroupForm";
 import type { EventMemberOption } from "@/ui/hooks/useEventMembers";
 import { BottomSheet } from "@/ui/components/BottomSheet";
 import { ConfirmDialog } from "@/ui/components/ConfirmDialog";
@@ -102,19 +102,19 @@ export function SettlementGroupSheet({ open, eventId, group, groups, members, tr
           {options.length === 0 && <p className="field__hint">{SG_TEXT.noPeople}</p>}
           <div className="sg-people">
             {options.map((m) => {
-              const other = otherGroupOf(groups, m.personId, group?.id ?? null);
               const isSelected = draft.memberIds.includes(m.personId);
+              const { other, disabled, conflict } = memberChipState(groups, m.personId, group?.id ?? null, isSelected);
               return (
                 <button
                   key={m.personId}
                   type="button"
                   className={`sg-chip${isSelected ? " sg-chip--selected" : ""}`}
                   aria-pressed={isSelected}
-                  disabled={Boolean(other)}
+                  disabled={disabled}
                   onClick={() => setDraft(toggleDraftMember(draft, m.personId, treasurerPersonId))}
                 >
                   <span>{m.name}</span>
-                  {other && <span className="sg-chip__note">{SG_TEXT.inOtherGroup(other.name)}</span>}
+                  {other && <span className="sg-chip__note">{conflict ? SG_TEXT.inOtherGroupConflict(other.name) : SG_TEXT.inOtherGroup(other.name)}</span>}
                 </button>
               );
             })}
