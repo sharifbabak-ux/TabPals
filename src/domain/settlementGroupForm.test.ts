@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { draftErrors, groupOfPerson, normalizeDraft, otherGroupOf, toggleDraftMember, treasurerIsLocked, type DraftContext } from "./settlementGroupForm";
+import { validateGroups } from "./settlementUnits";
+import { draftErrors, groupOfPerson, memberChipState, normalizeDraft, otherGroupOf, toggleDraftMember, treasurerIsLocked, type DraftContext } from "./settlementGroupForm";
 
 const ctx = (over: Partial<DraftContext> = {}): DraftContext => ({
   knownPersonIds: ["t", "a", "b", "c", "d"],
@@ -53,5 +54,39 @@ describe("settlementGroupForm", () => {
     expect(groupOfPerson(groups, "c")).toBeUndefined();
     expect(otherGroupOf(groups, "b", "g1")).toBeUndefined();
     expect(otherGroupOf(groups, "b", null)?.id).toBe("g1");
+  });
+});
+
+describe("SG-6b: fixing a person who is in two groups", () => {
+  const g1 = { id: "g1", name: "الف", memberIds: ["a", "c"], representativeId: "a" };
+  const g2 = { id: "g2", name: "ب", memberIds: ["b", "c"], representativeId: "b" };
+  const groups = [g1, g2];
+  const opts = { knownPersonIds: ["t", "a", "b", "c", "d"], treasurerId: "t" };
+
+  it("a selected person in another group is enabled (conflict); an unselected one stays disabled", () => {
+    expect(memberChipState(groups, "c", "g1", true)).toMatchObject({ disabled: false, conflict: true });
+    expect(memberChipState(groups, "c", "g1", false)).toMatchObject({ disabled: true, conflict: false });
+    expect(memberChipState(groups, "a", "g1", true)).toMatchObject({ disabled: false, conflict: false, other: undefined });
+  });
+
+  it("can be toggled off, and the conflict blocks saving until then", () => {
+    const ctx: DraftContext = { knownPersonIds: opts.knownPersonIds, treasurerId: "t", groups, editingId: "g1" };
+    const draft = { name: "الف", memberIds: ["a", "c", "d"], representativeId: "a" };
+    expect(draftErrors(draft, ctx)).toContain("person-in-multiple-groups");
+    const fixed = toggleDraftMember(draft, "c", "t");
+    expect(fixed.memberIds).toEqual(["a", "d"]);
+    expect(draftErrors(fixed, ctx)).toEqual([]);
+  });
+
+  it("removing him leaves too few members -> existing error", () => {
+    const ctx: DraftContext = { knownPersonIds: opts.knownPersonIds, treasurerId: "t", groups, editingId: "g1" };
+    const fixed = toggleDraftMember({ name: "الف", memberIds: ["a", "c"], representativeId: "a" }, "c", "t");
+    expect(draftErrors(fixed, ctx)).toEqual(["too-few-members"]);
+  });
+
+  it("fixing one group makes validateGroups pass", () => {
+    expect(validateGroups(groups, opts).map((e) => e.code)).toContain("person-in-multiple-groups");
+    const fixed = { ...g1, memberIds: ["a", "d"] };
+    expect(validateGroups([fixed, g2], opts)).toEqual([]);
   });
 });

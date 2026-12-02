@@ -115,6 +115,30 @@ describe("SettlementGroupsSection — admin", () => {
     expect(chip("ج").disabled).toBe(false);
   });
 
+  it("SG-6b: a selected person who is also in another group can be removed, which unblocks saving", async () => {
+    const { event, t, a, b, c, d } = await seed();
+    const g1 = await repo.create({ eventId: event.id, name: "اول", memberIds: [a, c], representativeId: a });
+    const g2 = await repo.create({ eventId: event.id, name: "دوم", memberIds: [b, d], representativeId: b });
+    // Simulate what sync produces: c ALSO in the second group (the repository itself refuses this).
+    await db.settlementGroups.update(g2.id, { memberIds: [b, d, c] });
+    await show(event.id, t);
+    await click(byText(".sg-item", "دوم")!);
+    expect(chip("ج").disabled).toBe(false);
+    expect(chip("ج").textContent).toContain("در گروه «اول» هم هست");
+    expect(chip("الف").disabled).toBe(true); // unselected + in another group: still not addable
+    expect(chip("ج").getAttribute("aria-pressed")).toBe("true");
+    expect(text()).toContain("هر نفر فقط در یک گروه می‌تواند باشد");
+    expect(save().disabled).toBe(true);
+    await click(chip("ج"));
+    expect(text()).not.toContain("هر نفر فقط در یک گروه می‌تواند باشد");
+    expect(save().disabled).toBe(false);
+    await click(save());
+    await settle();
+    expect((await repo.get(g2.id))!.memberIds).toEqual([b, d]);
+    expect((await repo.get(g1.id))!.memberIds).toEqual([a, c]);
+    void t;
+  });
+
   it("forces and locks the treasurer as representative, with a one-line reason and a hint", async () => {
     const { event, t, a } = await seed();
     await show(event.id, t);

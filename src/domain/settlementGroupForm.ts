@@ -32,6 +32,21 @@ export function otherGroupOf(groups: readonly SettlementGroupInput[], personId: 
   return groups.find((g) => g.id !== editingId && g.memberIds.includes(personId));
 }
 
+/**
+ * Chip state of a person in the editor. A selected person is always removable (even when a
+ * sync left them in two groups, so the conflict can be fixed here); an unselected person
+ * who is in another group cannot be added.
+ */
+export function memberChipState(
+  groups: readonly SettlementGroupInput[],
+  personId: string,
+  editingId: string | null,
+  selected: boolean
+): { other: SettlementGroupInput | undefined; disabled: boolean; conflict: boolean } {
+  const other = otherGroupOf(groups, personId, editingId);
+  return { other, disabled: Boolean(other) && !selected, conflict: Boolean(other) && selected };
+}
+
 /** The group a person belongs to, if any. */
 export function groupOfPerson(groups: readonly SettlementGroupInput[], personId: string): SettlementGroupInput | undefined {
   return groups.find((g) => g.memberIds.includes(personId));

@@ -105,6 +105,9 @@
 }
 
 .sg-chip__note {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
   font-size: 0.7rem;
   opacity: 0.85;
 }
