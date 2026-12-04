@@ -31,6 +31,8 @@ export interface SocketLike {
   connected: boolean;
   on(event: string, listener: (...args: any[]) => void): unknown; // eslint-disable-line @typescript-eslint/no-explicit-any
   close(): unknown;
+  /** Re-opens a socket that stopped on its own (server-side disconnect, rejected handshake). */
+  connect?(): unknown;
 }
 
 export type SocketFactory = (baseUrl: string, token: string) => SocketLike;
@@ -61,6 +63,9 @@ export interface SyncEngineDeps {
 }
 
 const MAX_BATCH_OPS = 500;
+
+/** Wake-up triggers (visible/focus/pageshow/online) closer together than this are coalesced into one sync. */
+export const WAKE_DEBOUNCE_MS = 5_000;
 
 function revokeMessage(reason: RevokeReason, title: string): string {
   switch (reason) {
@@ -94,11 +99,15 @@ export class SyncEngine {
   private epochs = new Map<string, number>();
   private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private retryAttempts = new Map<string, number>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private reconnectAttempts = new Map<string, number>();
+  private lastWakeAt = 0;
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private expectedPurges = new Set<string>();
   private revocations = new Map<string, RevocationRecord>();
   private listeners = new Set<() => void>();
   private unsubscribeSignal: (() => void) | null = null;
-  private windowHandler = () => this.fire(this.syncAll());
+  private wakeHandler = () => this.onWake();
   private started = false;
   readonly keys: KeyService;
 
@@ -125,9 +134,12 @@ export class SyncEngine {
     this.started = true;
     this.unsubscribeSignal = onOutboxChanged((id) => this.fire(this.flush(id)));
     if (typeof window !== "undefined") {
-      window.addEventListener("online", this.windowHandler);
+      window.addEventListener("online", this.wakeHandler);
+      window.addEventListener("focus", this.wakeHandler);
+      window.addEventListener("pageshow", this.wakeHandler);
       window.addEventListener("offline", this.notify);
     }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.wakeHandler);
     const links = await this.deps.db.onlineLinks.toArray();
     for (const link of links) {
       if (link.status !== "revoked") this.attach(link.localEventId);
@@ -144,9 +156,15 @@ export class SyncEngine {
     this.unsubscribeSignal?.();
     this.unsubscribeSignal = null;
     if (typeof window !== "undefined") {
-      window.removeEventListener("online", this.windowHandler);
+      window.removeEventListener("online", this.wakeHandler);
+      window.removeEventListener("focus", this.wakeHandler);
+      window.removeEventListener("pageshow", this.wakeHandler);
       window.removeEventListener("offline", this.notify);
     }
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.wakeHandler);
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = null;
+    this.lastWakeAt = 0;
     for (const id of [...this.sockets.keys()]) this.detach(id);
   }
 
@@ -185,6 +203,7 @@ export class SyncEngine {
     if (timer) clearTimeout(timer);
     this.retryTimers.delete(localEventId);
     this.retryAttempts.delete(localEventId);
+    this.clearReconnect(localEventId);
     this.states.delete(localEventId);
     this.epochs.set(localEventId, (this.epochs.get(localEventId) ?? 0) + 1);
     this.notify();
@@ -224,16 +243,22 @@ export class SyncEngine {
 
   private bindSocket(localEventId: string, socket: SocketLike): void {
     socket.on("connect", () => {
+      this.clearReconnect(localEventId);
       this.patchState(localEventId, { connected: true });
       // A reconnect may have missed role changes and ops: refresh both.
       this.fire(this.refreshMe(localEventId));
       this.fire(this.syncNow(localEventId));
     });
-    socket.on("disconnect", () => this.patchState(localEventId, { connected: false }));
+    socket.on("disconnect", (reason?: string) => {
+      this.patchState(localEventId, { connected: false });
+      // socket.io does not reconnect after a server-initiated disconnect on its own.
+      if (reason === "io server disconnect") this.scheduleReconnect(localEventId, socket);
+    });
     socket.on("connect_error", (err: { data?: { code?: string }; message?: string }) => {
       this.patchState(localEventId, { connected: false });
       const code = err?.data?.code;
       if (code === "device-revoked" || code === "unauthorized") this.fire(this.handleRevoked(localEventId, code));
+      else this.scheduleReconnect(localEventId, socket);
     });
     socket.on("ops", (payload: { ops?: RemoteOpEnvelope[]; lastSeq?: number }) => this.fire(this.onSocketOps(localEventId, payload)));
     socket.on("roles-changed", () => {
@@ -245,6 +270,67 @@ export class SyncEngine {
     socket.on("key-delivered", () => this.fire(this.receiveKey(localEventId)));
     socket.on("device-revoked", () => this.fire(this.handleRevoked(localEventId, "device-revoked")));
     socket.on("event-purged", () => this.fire(this.handleRevoked(localEventId, "event-purged")));
+  }
+
+  private clearReconnect(localEventId: string): void {
+    const timer = this.reconnectTimers.get(localEventId);
+    if (timer) clearTimeout(timer);
+    this.reconnectTimers.delete(localEventId);
+    this.reconnectAttempts.delete(localEventId);
+  }
+
+  /** Manual reconnect with backoff (1 s … 60 s) for the cases socket.io gives up on; one timer per event. */
+  private scheduleReconnect(localEventId: string, socket: SocketLike): void {
+    if (this.reconnectTimers.has(localEventId) || this.sockets.get(localEventId) !== socket) return;
+    const attempts = this.reconnectAttempts.get(localEventId) ?? 0;
+    this.reconnectAttempts.set(localEventId, attempts + 1);
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(localEventId);
+      if (this.sockets.get(localEventId) !== socket || socket.connected) return;
+      try {
+        socket.connect?.();
+      } catch {
+        this.scheduleReconnect(localEventId, socket);
+      }
+    }, backoffDelayMs(attempts));
+    this.reconnectTimers.set(localEventId, timer);
+  }
+
+  /** visibilitychange (visible) / focus / pageshow / online: reconnect dead sockets and sync, at most once per WAKE_DEBOUNCE_MS (extra triggers collapse into one trailing run). */
+  private onWake(): void {
+    if (!this.started) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const wait = this.lastWakeAt + WAKE_DEBOUNCE_MS - Date.now();
+    if (wait > 0) {
+      if (!this.wakeTimer) {
+        this.wakeTimer = setTimeout(() => {
+          this.wakeTimer = null;
+          this.onWake();
+        }, wait);
+      }
+      return;
+    }
+    this.lastWakeAt = Date.now();
+    this.fire(this.wakeAll());
+  }
+
+  private async wakeAll(): Promise<void> {
+    const links = await this.deps.db.onlineLinks.toArray();
+    await Promise.all(
+      links
+        .filter((l) => l.status !== "revoked")
+        .map((l) => {
+          const socket = this.sockets.get(l.localEventId);
+          if (socket && !socket.connected) {
+            try {
+              socket.connect?.();
+            } catch {
+              // the sync below / the reconnect timer will try again
+            }
+          }
+          return this.syncNow(l.localEventId);
+        })
+    );
   }
 
   private bumpAccess(localEventId: string): void {
@@ -365,6 +451,7 @@ export class SyncEngine {
         await this.flushLocked(localEventId);
       } finally {
         this.patchState(localEventId, { syncing: false });
+        await this.ensureRetry(localEventId);
       }
     });
   }
@@ -382,6 +469,7 @@ export class SyncEngine {
         await this.flushLocked(localEventId);
       } finally {
         this.patchState(localEventId, { syncing: false });
+        await this.ensureRetry(localEventId);
       }
     });
   }
@@ -454,7 +542,8 @@ export class SyncEngine {
         if (!page.hasMore) break;
       }
       await this.verifyKeyAfterInbound(localEventId);
-      this.clearRetry(localEventId);
+      // Only the timer: the backoff attempts reset once the outbox drained too (a failing push must not retry at 1 s forever).
+      this.clearRetryTimer(localEventId);
       this.patchState(localEventId, { lastError: null });
       return true;
     } catch (err) {
@@ -523,7 +612,8 @@ export class SyncEngine {
 
       const current = await this.deps.db.onlineLinks.get(localEventId);
       if (current && current.status === "uploading" && blockedCount === 0) await this.deps.db.onlineLinks.update(localEventId, { status: "online" });
-      this.clearRetry(localEventId);
+      if (blockedCount === 0) this.clearRetry(localEventId);
+      else this.clearRetryTimer(localEventId);
       this.patchState(localEventId, { lastError: null });
     } catch (err) {
       await this.handleFailure(localEventId, err);
@@ -592,11 +682,28 @@ export class SyncEngine {
 
   // --- failures -----------------------------------------------------------
 
-  private clearRetry(localEventId: string): void {
+  private clearRetryTimer(localEventId: string): void {
     const timer = this.retryTimers.get(localEventId);
     if (timer) clearTimeout(timer);
     this.retryTimers.delete(localEventId);
+  }
+
+  private clearRetry(localEventId: string): void {
+    this.clearRetryTimer(localEventId);
     this.retryAttempts.delete(localEventId);
+  }
+
+  /** While changes are still queued (not rejected) for a linked, attached event, a retry is always scheduled (at most one timer). */
+  private async ensureRetry(localEventId: string): Promise<void> {
+    try {
+      if (this.retryTimers.has(localEventId) || !this.sockets.has(localEventId)) return;
+      const link = await this.deps.db.onlineLinks.get(localEventId);
+      if (!link || link.status === "revoked") return;
+      const pending = await this.deps.db.outbox.where("localEventId").equals(localEventId).filter((row) => !row.rejected).count();
+      if (pending > 0 && this.sockets.has(localEventId)) this.scheduleRetry(localEventId);
+    } catch {
+      // DB closing: nothing to schedule
+    }
   }
 
   private async handleFailure(localEventId: string, err: unknown): Promise<void> {

@@ -32,33 +32,62 @@ export class NetworkError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, options: { token?: string; body?: unknown } = {}): Promise<T> {
+/**
+ * Request timeouts in one place (mutable so tests can shorten them). A timeout behaves like a network failure:
+ * it surfaces as `NetworkError` and goes through the engine's normal retry/backoff path.
+ */
+export const REQUEST_TIMEOUTS_MS = { default: 20_000, push: 60_000 };
+
+async function request<T>(method: string, path: string, options: { token?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
 
-  let response: Response;
-  try {
-    response = await fetch(`${getApiBase()}${path}`, {
-      method,
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-    });
-  } catch {
-    throw new NetworkError();
-  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Races the whole exchange (headers AND body) so a half-dead connection can never hang the caller, even if fetch ignores the abort signal.
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new NetworkError());
+    }, options.timeoutMs ?? REQUEST_TIMEOUTS_MS.default);
+  });
+  timedOut.catch(() => undefined);
 
-  let payload: unknown = null;
+  const exchange = (async () => {
+    let response: Response;
+    try {
+      response = await fetch(`${getApiBase()}${path}`, {
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal
+      });
+    } catch {
+      throw new NetworkError();
+    }
+
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch (err) {
+      // empty / non-JSON body; an aborted body read is a timeout, not an empty body
+      if (controller.signal.aborted) throw new NetworkError();
+      void err;
+    }
+    if (!response.ok) {
+      const err = (payload as { error?: { code?: string; message?: string } } | null)?.error;
+      throw new ApiError(response.status, err?.code ?? `http-${response.status}`, err?.message);
+    }
+    return payload as T;
+  })();
+  exchange.catch(() => undefined);
+
   try {
-    payload = await response.json();
-  } catch {
-    // empty / non-JSON body
+    return await Promise.race([exchange, timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
-  if (!response.ok) {
-    const err = (payload as { error?: { code?: string; message?: string } } | null)?.error;
-    throw new ApiError(response.status, err?.code ?? `http-${response.status}`, err?.message);
-  }
-  return payload as T;
 }
 
 export interface MemberInput {
@@ -173,7 +202,7 @@ export const api = {
     return request<{ deviceToken: string; deviceId: string }>("POST", "/v1/events", { body });
   },
   pushOps(token: string, eventId: string, ops: ServerOp[]) {
-    return request<PushResult>("POST", `/v1/events/${encodeURIComponent(eventId)}/ops`, { token, body: { ops } });
+    return request<PushResult>("POST", `/v1/events/${encodeURIComponent(eventId)}/ops`, { token, body: { ops }, timeoutMs: REQUEST_TIMEOUTS_MS.push });
   },
   pullOps(token: string, eventId: string, after: number, limit = 500) {
     return request<PullResult>("GET", `/v1/events/${encodeURIComponent(eventId)}/ops?after=${after}&limit=${limit}`, { token });
